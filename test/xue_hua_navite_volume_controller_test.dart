@@ -207,6 +207,7 @@ class MockXueHuaNaviteVolumeControllerPlatform
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   final XueHuaNaviteVolumeControllerPlatform initialPlatform =
       XueHuaNaviteVolumeControllerPlatform.instance;
 

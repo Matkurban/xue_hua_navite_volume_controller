@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:signal_wire/signal_wire.dart';
 import 'package:xue_hua_navite_volume_controller_example/app/volume_controller_example_app.dart';
 
 void main() {
@@ -65,6 +66,8 @@ void main() {
               return true;
             case 'getAppVolume':
               return 1.0;
+            case 'getWebGainBoost':
+              return 1.0;
             default:
               return null;
           }
@@ -72,18 +75,26 @@ void main() {
   });
 
   tearDown(() {
+    Wire.reset(clearPermanent: true);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
   });
 
-  testWidgets('VolumeControllerExampleApp renders dashboard and volume state', (
-    WidgetTester tester,
-  ) async {
-    await tester.pumpWidget(const VolumeControllerExampleApp());
-    await tester.pumpAndSettle();
+  testWidgets(
+    'VolumeControllerExampleApp renders adaptive branches and volume state',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(const VolumeControllerExampleApp());
+      await tester.pumpAndSettle();
 
-    expect(find.text('XueHua Volume Controller v1.0.0'), findsOneWidget);
-    expect(find.textContaining('65%'), findsWidgets);
-    expect(find.textContaining('MacBook Pro Speakers'), findsWidgets);
-  });
+      expect(find.text('音量控制'), findsWidgets);
+      expect(find.textContaining('65%'), findsWidgets);
+      expect(find.textContaining('MacBook Pro Speakers'), findsWidgets);
+
+      // 切换到能力与日志分支，验证路由切换与后端诊断展示
+      await tester.tap(find.text('能力日志').first);
+      await tester.pumpAndSettle();
+      expect(find.text('能力与日志'), findsOneWidget);
+      expect(find.text('macOS CoreAudio'), findsOneWidget);
+    },
+  );
 }

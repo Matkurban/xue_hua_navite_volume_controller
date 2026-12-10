@@ -20,6 +20,22 @@ set(PLUGIN_NAME "xue_hua_navite_volume_controller_plugin")
 list(APPEND PLUGIN_SOURCES
   "xue_hua_navite_volume_controller_plugin.cpp"
   "xue_hua_navite_volume_controller_plugin.h"
+  "com/scoped_com_initializer.cpp"
+  "com/scoped_com_initializer.h"
+  "com/policy_config_interface.h"
+  "com/policy_config_client.h"
+  "audio/windows_string_converter.cpp"
+  "audio/windows_string_converter.h"
+  "audio/windows_endpoint_volume_controller.cpp"
+  "audio/windows_endpoint_volume_controller.h"
+  "audio/windows_audio_device_manager.cpp"
+  "audio/windows_audio_device_manager.h"
+  "observer/main_thread_dispatcher.cpp"
+  "observer/main_thread_dispatcher.h"
+  "observer/volume_endpoint_notification_client.cpp"
+  "observer/volume_endpoint_notification_client.h"
+  "model/windows_capabilities_provider.cpp"
+  "model/windows_capabilities_provider.h"
 )
 
 # Define the plugin library target. Its name must not be changed (see comment
@@ -44,9 +60,10 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 
 # Source include directories and library dependencies. Add any plugin-specific
 # dependencies here.
-target_include_directories(${PLUGIN_NAME} INTERFACE
-  "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
+target_include_directories(${PLUGIN_NAME}
+  INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin ole32)
 
 # List of absolute paths to libraries that should be bundled with the plugin.
 # This list could contain prebuilt libraries, or libraries created by an
@@ -86,7 +103,7 @@ add_executable(${TEST_RUNNER}
 )
 apply_standard_settings(${TEST_RUNNER})
 target_include_directories(${TEST_RUNNER} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(${TEST_RUNNER} PRIVATE flutter_wrapper_plugin)
+target_link_libraries(${TEST_RUNNER} PRIVATE flutter_wrapper_plugin ole32)
 target_link_libraries(${TEST_RUNNER} PRIVATE gtest_main gmock)
 # flutter_wrapper_plugin has link dependencies on the Flutter DLL.
 add_custom_command(TARGET ${TEST_RUNNER} POST_BUILD

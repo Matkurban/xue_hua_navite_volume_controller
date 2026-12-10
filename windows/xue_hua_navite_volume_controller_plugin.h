@@ -9,6 +9,10 @@
 #include <mutex>
 #include <string>
 
+#include "audio/windows_audio_device_manager.h"
+#include "audio/windows_endpoint_volume_controller.h"
+#include "observer/main_thread_dispatcher.h"
+
 namespace xue_hua_navite_volume_controller {
 
 class VolumeEndpointNotificationClient;
@@ -38,32 +42,20 @@ class XueHuaNaviteVolumeControllerPlugin : public flutter::Plugin {
   void NotifyDefaultDeviceChangedFromCallback();
 
  private:
-  flutter::EncodableMap BuildVolumeStateMap(const std::string &stream_name);
-  flutter::EncodableMap BuildCapabilitiesMap();
-  flutter::EncodableList ListOutputDevices();
-  bool SelectDefaultOutputDevice(const std::string &device_id);
-  double ReadMasterVolume();
-  bool ReadMasterMuted();
-  flutter::EncodableMap WriteMasterVolume(double target_volume,
-                                          const std::string &stream_name,
-                                          const std::string &reason);
-  flutter::EncodableMap WriteMasterMuted(bool muted,
-                                         const std::string &stream_name);
-  double ReadProcessAppVolume();
-  double WriteProcessAppVolume(double target_volume);
-
   void StartEndpointObservation();
   void StopEndpointObservation();
+  std::string GetDefaultStreamName();
   void EmitVolumeChange(const flutter::EncodableMap &state_map,
-                        double old_volume,
-                        const std::string &reason);
+                        double old_volume, const std::string &reason);
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
-  std::string default_stream_name_ = "media";
-  double pre_mute_volume_ = 0.5;
-  double last_known_volume_ = 0.5;
-  bool is_observing_ = false;
+  WindowsEndpointVolumeController volume_controller_;
+  WindowsAudioDeviceManager device_manager_;
+  MainThreadDispatcher dispatcher_;
+
   std::mutex mutex_;
+  std::string default_stream_name_ = "media";
+  bool is_observing_ = false;
   VolumeEndpointNotificationClient *notification_client_ = nullptr;
 };
 

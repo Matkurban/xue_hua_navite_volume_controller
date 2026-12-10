@@ -1,4 +1,4 @@
-# The Flutter tooling requires that developers have CMake 3.10 or later
+# The Flutter tooling requires that developers have a version of CMake 3.10 or later
 # installed. You should not increase this version, as doing so will cause
 # the plugin to fail to compile for some customers of the plugin.
 cmake_minimum_required(VERSION 3.10)
@@ -14,6 +14,11 @@ set(PLUGIN_NAME "xue_hua_navite_volume_controller_plugin")
 # Any new source files that you add to the plugin should be added here.
 list(APPEND PLUGIN_SOURCES
   "xue_hua_navite_volume_controller_plugin.cc"
+  "audio/linux_command_runner.cc"
+  "audio/linux_audio_backend_detector.cc"
+  "audio/linux_volume_controller.cc"
+  "device/linux_audio_device_manager.cc"
+  "model/linux_capabilities_provider.cc"
 )
 
 # Define the plugin library target. Its name must not be changed (see comment
@@ -36,8 +41,9 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 
 # Source include directories and library dependencies. Add any plugin-specific
 # dependencies here.
-target_include_directories(${PLUGIN_NAME} INTERFACE
-  "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(${PLUGIN_NAME}
+  INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
 

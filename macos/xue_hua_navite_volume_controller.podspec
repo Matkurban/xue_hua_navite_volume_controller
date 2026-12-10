@@ -4,7 +4,7 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'xue_hua_navite_volume_controller'
-  s.version          = '1.0.0'
+  s.version          = '1.1.0'
   s.summary          = 'Cross-platform system & application audio volume controller plugin for Flutter.'
   s.description      = <<-DESC
 Cross-platform system and application audio volume controller for Flutter across Android, iOS, macOS, Windows, Linux, and Web.

@@ -5,13 +5,17 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
-#include <vector>
 
+#include "audio/linux_volume_controller.h"
+#include "device/linux_audio_device_manager.h"
+#include "model/linux_capabilities_provider.h"
 #include "xue_hua_navite_volume_controller_plugin_private.h"
+
+using xue_hua_navite_volume_controller::LinuxAudioDeviceManager;
+using xue_hua_navite_volume_controller::LinuxCapabilitiesProvider;
+using xue_hua_navite_volume_controller::LinuxVolumeController;
 
 #define XUE_HUA_NAVITE_VOLUME_CONTROLLER_PLUGIN(obj) \
   (G_TYPE_CHECK_INSTANCE_CAST(                       \
@@ -34,207 +38,11 @@ G_DEFINE_TYPE(XueHuaNaviteVolumeControllerPlugin,
 
 namespace {
 
-enum class LinuxAudioBackend {
-  kWpctl,
-  kPactl,
-  kAmixer,
-  kFallbackMemory,
-};
-
-double g_fallback_volume = 0.5;
-bool g_fallback_muted = false;
-
-std::string RunCommandCapture(const std::string& cmd) {
-  std::string output;
-  FILE* pipe = popen(cmd.c_str(), "r");
-  if (!pipe) return output;
-  char buffer[256];
-  while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
-    output += buffer;
-  }
-  pclose(pipe);
-  return output;
-}
-
-bool CommandExists(const char* binary) {
-  std::string cmd = std::string("command -v ") + binary + " >/dev/null 2>&1";
-  return system(cmd.c_str()) == 0;
-}
-
-LinuxAudioBackend DetectLinuxBackend() {
-  static bool initialized = false;
-  static LinuxAudioBackend cached = LinuxAudioBackend::kFallbackMemory;
-  if (initialized) return cached;
-  initialized = true;
-
-  if (CommandExists("pactl")) {
-    std::string out = RunCommandCapture("pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null");
-    if (!out.empty()) {
-      cached = LinuxAudioBackend::kPactl;
-      return cached;
-    }
-  }
-  if (CommandExists("wpctl")) {
-    std::string out = RunCommandCapture("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null");
-    if (!out.empty()) {
-      cached = LinuxAudioBackend::kWpctl;
-      return cached;
-    }
-  }
-  if (CommandExists("amixer")) {
-    std::string out = RunCommandCapture("amixer get Master 2>/dev/null");
-    if (!out.empty()) {
-      cached = LinuxAudioBackend::kAmixer;
-      return cached;
-    }
-  }
-  cached = LinuxAudioBackend::kFallbackMemory;
-  return cached;
-}
-
-const char* BackendDisplayName(LinuxAudioBackend backend) {
-  switch (backend) {
-    case LinuxAudioBackend::kPactl:
-      return "Linux PulseAudio / PipeWire (pactl)";
-    case LinuxAudioBackend::kWpctl:
-      return "Linux PipeWire WirePlumber (wpctl)";
-    case LinuxAudioBackend::kAmixer:
-      return "Linux ALSA Mixer (amixer)";
-    case LinuxAudioBackend::kFallbackMemory:
-      return "Linux Software Mixer Fallback";
-  }
-  return "Linux Audio";
-}
-
-void QueryLinuxVolumeAndMute(double* out_volume, bool* out_muted) {
-  LinuxAudioBackend backend = DetectLinuxBackend();
-  if (backend == LinuxAudioBackend::kPactl) {
-    std::string vol_out =
-        RunCommandCapture("pactl get-sink-volume @DEFAULT_SINK@ 2>/dev/null");
-    size_t pct_pos = vol_out.find('%');
-    if (pct_pos != std::string::npos) {
-      size_t start = pct_pos;
-      while (start > 0 && std::isdigit(static_cast<unsigned char>(vol_out[start - 1]))) {
-        --start;
-      }
-      if (start < pct_pos) {
-        int pct = std::atoi(vol_out.substr(start, pct_pos - start).c_str());
-        *out_volume = std::clamp(pct / 100.0, 0.0, 1.0);
-      }
-    }
-    std::string mute_out =
-        RunCommandCapture("pactl get-sink-mute @DEFAULT_SINK@ 2>/dev/null");
-    *out_muted = (mute_out.find("yes") != std::string::npos) || (*out_volume <= 0.0001);
-    return;
-  }
-
-  if (backend == LinuxAudioBackend::kWpctl) {
-    std::string out =
-        RunCommandCapture("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null");
-    // Format: "Volume: 0.45" or "Volume: 0.45 [MUTED]"
-    size_t colon = out.find(':');
-    if (colon != std::string::npos) {
-      double val = std::atof(out.substr(colon + 1).c_str());
-      *out_volume = std::clamp(val, 0.0, 1.0);
-    }
-    *out_muted = (out.find("MUTED") != std::string::npos) || (*out_volume <= 0.0001);
-    return;
-  }
-
-  if (backend == LinuxAudioBackend::kAmixer) {
-    std::string out = RunCommandCapture("amixer get Master 2>/dev/null");
-    size_t pct_pos = out.find('%');
-    if (pct_pos != std::string::npos) {
-      size_t start = pct_pos;
-      while (start > 0 && std::isdigit(static_cast<unsigned char>(out[start - 1]))) {
-        --start;
-      }
-      if (start < pct_pos) {
-        int pct = std::atoi(out.substr(start, pct_pos - start).c_str());
-        *out_volume = std::clamp(pct / 100.0, 0.0, 1.0);
-      }
-    }
-    *out_muted = (out.find("[off]") != std::string::npos) || (*out_volume <= 0.0001);
-    return;
-  }
-
-  *out_volume = g_fallback_volume;
-  *out_muted = g_fallback_muted;
-}
-
-void ApplyLinuxVolume(double target_volume) {
-  double clamped = std::clamp(target_volume, 0.0, 1.0);
-  int pct = static_cast<int>(std::round(clamped * 100.0));
-  g_fallback_volume = clamped;
-  if (clamped > 0.0001) {
-    g_fallback_muted = false;
-  }
-
-  LinuxAudioBackend backend = DetectLinuxBackend();
-  char cmd[256];
-  if (backend == LinuxAudioBackend::kPactl) {
-    if (clamped > 0.0001) {
-      std::snprintf(cmd, sizeof(cmd),
-                    "pactl set-sink-mute @DEFAULT_SINK@ 0 >/dev/null 2>&1 && "
-                    "pactl set-sink-volume @DEFAULT_SINK@ %d%% >/dev/null 2>&1",
-                    pct);
-    } else {
-      std::snprintf(cmd, sizeof(cmd),
-                    "pactl set-sink-volume @DEFAULT_SINK@ 0%% >/dev/null 2>&1");
-    }
-    (void)system(cmd);
-  } else if (backend == LinuxAudioBackend::kWpctl) {
-    if (clamped > 0.0001) {
-      std::snprintf(cmd, sizeof(cmd),
-                    "wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1 && "
-                    "wpctl set-volume @DEFAULT_AUDIO_SINK@ %.2f >/dev/null 2>&1",
-                    clamped);
-    } else {
-      std::snprintf(cmd, sizeof(cmd),
-                    "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.0 >/dev/null 2>&1");
-    }
-    (void)system(cmd);
-  } else if (backend == LinuxAudioBackend::kAmixer) {
-    std::snprintf(cmd, sizeof(cmd),
-                  "amixer set Master %d%% unmute >/dev/null 2>&1", pct);
-    (void)system(cmd);
-  }
-}
-
-void ApplyLinuxMute(bool muted) {
-  g_fallback_muted = muted;
-  LinuxAudioBackend backend = DetectLinuxBackend();
-  if (backend == LinuxAudioBackend::kPactl) {
-    std::string cmd = std::string("pactl set-sink-mute @DEFAULT_SINK@ ") +
-                      (muted ? "1" : "0") + " >/dev/null 2>&1";
-    (void)system(cmd.c_str());
-  } else if (backend == LinuxAudioBackend::kWpctl) {
-    std::string cmd = std::string("wpctl set-mute @DEFAULT_AUDIO_SINK@ ") +
-                      (muted ? "1" : "0") + " >/dev/null 2>&1";
-    (void)system(cmd.c_str());
-  } else if (backend == LinuxAudioBackend::kAmixer) {
-    std::string cmd = std::string("amixer set Master ") +
-                      (muted ? "mute" : "unmute") + " >/dev/null 2>&1";
-    (void)system(cmd.c_str());
-  }
-}
-
-std::string ReadDefaultSinkName() {
-  if (DetectLinuxBackend() == LinuxAudioBackend::kPactl) {
-    std::string out = RunCommandCapture("pactl get-default-sink 2>/dev/null");
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
-      out.pop_back();
-    }
-    if (!out.empty()) return out;
-  }
-  return "Linux Default Audio Sink";
-}
-
 FlValue* BuildVolumeStateFlValue(XueHuaNaviteVolumeControllerPlugin* self,
                                  const gchar* stream_name) {
   double vol = 0.5;
   bool muted = false;
-  QueryLinuxVolumeAndMute(&vol, &muted);
+  LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
 
   self->last_volume = vol;
   self->last_muted = muted;
@@ -242,24 +50,43 @@ FlValue* BuildVolumeStateFlValue(XueHuaNaviteVolumeControllerPlugin* self,
     self->pre_mute_volume = vol;
   }
 
-  std::string sink_name = ReadDefaultSinkName();
+  g_autoptr(FlValue) current_dev =
+      LinuxAudioDeviceManager::GetCurrentOutputDevice(vol, muted);
+  const char* dev_name = "Linux Default Audio Sink";
+  const char* dev_route = "speaker";
+  const char* dev_id = "Linux Default Audio Sink";
+  if (current_dev && fl_value_get_type(current_dev) == FL_VALUE_TYPE_MAP) {
+    FlValue* name_val = fl_value_lookup_string(current_dev, "name");
+    if (name_val && fl_value_get_type(name_val) == FL_VALUE_TYPE_STRING) {
+      dev_name = fl_value_get_string(name_val);
+    }
+    FlValue* route_val = fl_value_lookup_string(current_dev, "route");
+    if (route_val && fl_value_get_type(route_val) == FL_VALUE_TYPE_STRING) {
+      dev_route = fl_value_get_string(route_val);
+    }
+    FlValue* id_val = fl_value_lookup_string(current_dev, "id");
+    if (id_val && fl_value_get_type(id_val) == FL_VALUE_TYPE_STRING) {
+      dev_id = fl_value_get_string(id_val);
+    }
+  }
 
   FlValue* map = fl_value_new_map();
   fl_value_set_string_take(map, "volume", fl_value_new_float(vol));
   fl_value_set_string_take(map, "isMuted", fl_value_new_bool(muted));
-  fl_value_set_string_take(map, "streamType",
-                           fl_value_new_string(stream_name ? stream_name : "media"));
-  fl_value_set_string_take(map, "stepIndex",
-                           fl_value_new_int(static_cast<int64_t>(std::round(vol * 100.0))));
+  fl_value_set_string_take(
+      map, "streamType",
+      fl_value_new_string(stream_name ? stream_name : "media"));
+  fl_value_set_string_take(
+      map, "stepIndex",
+      fl_value_new_int(static_cast<int64_t>(std::round(vol * 100.0))));
   fl_value_set_string_take(map, "maxSteps", fl_value_new_int(100));
   fl_value_set_string_take(map, "minSteps", fl_value_new_int(0));
   fl_value_set_string_take(map, "ringerMode",
                            fl_value_new_string(muted ? "silent" : "normal"));
   fl_value_set_string_take(map, "outputDeviceName",
-                           fl_value_new_string(sink_name.c_str()));
-  fl_value_set_string_take(map, "outputRoute", fl_value_new_string("speaker"));
-  fl_value_set_string_take(map, "outputDeviceId",
-                           fl_value_new_string(sink_name.c_str()));
+                           fl_value_new_string(dev_name));
+  fl_value_set_string_take(map, "outputRoute", fl_value_new_string(dev_route));
+  fl_value_set_string_take(map, "outputDeviceId", fl_value_new_string(dev_id));
   return map;
 }
 
@@ -284,7 +111,7 @@ gboolean OnLinuxVolumePollTick(gpointer user_data) {
       XUE_HUA_NAVITE_VOLUME_CONTROLLER_PLUGIN(user_data);
   double current_vol = 0.5;
   bool current_muted = false;
-  QueryLinuxVolumeAndMute(&current_vol, &current_muted);
+  LinuxVolumeController::QueryVolumeAndMute(&current_vol, &current_muted);
 
   if (std::abs(current_vol - self->last_volume) > 0.005 ||
       current_muted != static_cast<bool>(self->last_muted)) {
@@ -299,43 +126,7 @@ gboolean OnLinuxVolumePollTick(gpointer user_data) {
 }  // namespace
 
 FlMethodResponse* get_linux_capabilities() {
-  g_autoptr(FlValue) cap = fl_value_new_map();
-  fl_value_set_string_take(cap, "platform", fl_value_new_string("linux"));
-  fl_value_set_string_take(cap, "supportsSystemVolumeControl",
-                           fl_value_new_bool(TRUE));
-  fl_value_set_string_take(cap, "supportsMuteControl",
-                           fl_value_new_bool(TRUE));
-  fl_value_set_string_take(cap, "supportsVolumeChangeListening",
-                           fl_value_new_bool(TRUE));
-  fl_value_set_string_take(cap, "supportsHardwareButtonInterception",
-                           fl_value_new_bool(FALSE));
-  fl_value_set_string_take(cap, "supportsSystemUIControl",
-                           fl_value_new_bool(FALSE));
-  fl_value_set_string_take(cap, "supportsMultipleStreamTypes",
-                           fl_value_new_bool(FALSE));
-  fl_value_set_string_take(cap, "supportsRingerMode",
-                           fl_value_new_bool(FALSE));
-  fl_value_set_string_take(cap, "supportsAudioDeviceListing",
-                           fl_value_new_bool(TRUE));
-  fl_value_set_string_take(
-      cap, "supportsDeviceSelection",
-      fl_value_new_bool(DetectLinuxBackend() == LinuxAudioBackend::kPactl));
-  fl_value_set_string_take(cap, "supportsAppVolumeControl",
-                           fl_value_new_bool(FALSE));
-
-  g_autoptr(FlValue) streams = fl_value_new_list();
-  fl_value_append_take(streams, fl_value_new_string("media"));
-  fl_value_set_string(cap, "supportedStreams", streams);
-  fl_value_set_string_take(
-      cap, "audioBackend",
-      fl_value_new_string(BackendDisplayName(DetectLinuxBackend())));
-
-  g_autoptr(FlValue) notes = fl_value_new_list();
-  fl_value_append_take(
-      notes, fl_value_new_string(
-                 "Automatically detects PipeWire (wpctl), PulseAudio (pactl), or ALSA (amixer) at runtime without requiring extra compile-time libraries."));
-  fl_value_set_string(cap, "platformNotes", notes);
-  return FL_METHOD_RESPONSE(fl_method_success_response_new(cap));
+  return LinuxCapabilitiesProvider::BuildCapabilitiesResponse();
 }
 
 static void xue_hua_navite_volume_controller_plugin_handle_method_call(
@@ -385,50 +176,19 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
     g_free(self->default_stream);
     self->default_stream = g_strdup(stream);
     bool listen = get_bool_arg("listenToVolumeChanges", true);
-    if (listen && self->poll_timer_id == 0) {
-      self->poll_timer_id =
-          g_timeout_add(350, OnLinuxVolumePollTick, self);
+    if (listen) {
+      if (self->poll_timer_id == 0) {
+        self->poll_timer_id = g_timeout_add(350, OnLinuxVolumePollTick, self);
+      }
+    } else if (self->poll_timer_id != 0) {
+      g_source_remove(self->poll_timer_id);
+      self->poll_timer_id = 0;
     }
-    g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, self->default_stream);
+    g_autoptr(FlValue) state =
+        BuildVolumeStateFlValue(self, self->default_stream);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(state));
   } else if (strcmp(method, "getCapabilities") == 0) {
-    g_autoptr(FlValue) cap = fl_value_new_map();
-    fl_value_set_string_take(cap, "platform", fl_value_new_string("linux"));
-    fl_value_set_string_take(cap, "supportsSystemVolumeControl",
-                             fl_value_new_bool(TRUE));
-    fl_value_set_string_take(cap, "supportsMuteControl",
-                             fl_value_new_bool(TRUE));
-    fl_value_set_string_take(cap, "supportsVolumeChangeListening",
-                             fl_value_new_bool(TRUE));
-    fl_value_set_string_take(cap, "supportsHardwareButtonInterception",
-                             fl_value_new_bool(FALSE));
-    fl_value_set_string_take(cap, "supportsSystemUIControl",
-                             fl_value_new_bool(FALSE));
-    fl_value_set_string_take(cap, "supportsMultipleStreamTypes",
-                             fl_value_new_bool(FALSE));
-    fl_value_set_string_take(cap, "supportsRingerMode",
-                             fl_value_new_bool(FALSE));
-    fl_value_set_string_take(cap, "supportsAudioDeviceListing",
-                             fl_value_new_bool(TRUE));
-    fl_value_set_string_take(
-        cap, "supportsDeviceSelection",
-        fl_value_new_bool(DetectLinuxBackend() == LinuxAudioBackend::kPactl));
-    fl_value_set_string_take(cap, "supportsAppVolumeControl",
-                             fl_value_new_bool(FALSE));
-
-    g_autoptr(FlValue) streams = fl_value_new_list();
-    fl_value_append_take(streams, fl_value_new_string("media"));
-    fl_value_set_string(cap, "supportedStreams", streams);
-    fl_value_set_string_take(
-        cap, "audioBackend",
-        fl_value_new_string(BackendDisplayName(DetectLinuxBackend())));
-
-    g_autoptr(FlValue) notes = fl_value_new_list();
-    fl_value_append_take(
-        notes, fl_value_new_string(
-                   "Automatically detects PipeWire (wpctl), PulseAudio (pactl), or ALSA (amixer) at runtime without requiring extra compile-time libraries."));
-    fl_value_set_string(cap, "platformNotes", notes);
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(cap));
+    response = LinuxCapabilitiesProvider::BuildCapabilitiesResponse();
   } else if (strcmp(method, "getVolumeState") == 0) {
     const char* stream = get_str_arg("streamType", self->default_stream);
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
@@ -436,14 +196,14 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
   } else if (strcmp(method, "getVolume") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     g_autoptr(FlValue) res = fl_value_new_float(vol);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "setVolume") == 0) {
     const char* stream = get_str_arg("streamType", self->default_stream);
     double target = std::clamp(get_double_arg("volume", 0.5), 0.0, 1.0);
     double old_vol = self->last_volume;
-    ApplyLinuxVolume(target);
+    LinuxVolumeController::ApplyVolume(target);
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
     EmitLinuxVolumeChange(self, state, old_vol, "programmatic");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(state));
@@ -452,9 +212,9 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
     double delta = std::clamp(get_double_arg("delta", 0.0), -1.0, 1.0);
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     double target = std::clamp(vol + delta, 0.0, 1.0);
-    ApplyLinuxVolume(target);
+    LinuxVolumeController::ApplyVolume(target);
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
     EmitLinuxVolumeChange(self, state, vol, "adjustVolume");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(state));
@@ -463,12 +223,12 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
     const char* direction = get_str_arg("direction", "up");
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     if (strcmp(direction, "mute") == 0) {
-      ApplyLinuxMute(!muted);
+      LinuxVolumeController::ApplyMute(!muted);
     } else {
       double step = (strcmp(direction, "up") == 0) ? 0.05 : -0.05;
-      ApplyLinuxVolume(std::clamp(vol + step, 0.0, 1.0));
+      LinuxVolumeController::ApplyVolume(std::clamp(vol + step, 0.0, 1.0));
     }
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
     EmitLinuxVolumeChange(self, state, vol, "stepVolume");
@@ -476,23 +236,24 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
   } else if (strcmp(method, "getAllStreamVolumes") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     g_autoptr(FlValue) map = fl_value_new_map();
     fl_value_set_string_take(map, "media", fl_value_new_float(vol));
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(map));
   } else if (strcmp(method, "isMuted") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     g_autoptr(FlValue) res = fl_value_new_bool(muted);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "setMute") == 0) {
     const char* stream = get_str_arg("streamType", self->default_stream);
     bool muted = get_bool_arg("muted", false);
     double old_vol = self->last_volume;
-    ApplyLinuxMute(muted);
+    LinuxVolumeController::ApplyMute(muted);
     if (!muted && old_vol <= 0.0001) {
-      ApplyLinuxVolume(self->pre_mute_volume > 0.0001 ? self->pre_mute_volume : 0.5);
+      LinuxVolumeController::ApplyVolume(
+          self->pre_mute_volume > 0.0001 ? self->pre_mute_volume : 0.5);
     }
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
     EmitLinuxVolumeChange(self, state, old_vol, "muteChange");
@@ -501,22 +262,24 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
     const char* stream = get_str_arg("streamType", self->default_stream);
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
-    ApplyLinuxMute(!muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::ApplyMute(!muted);
     g_autoptr(FlValue) state = BuildVolumeStateFlValue(self, stream);
     EmitLinuxVolumeChange(self, state, vol, "muteChange");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(state));
   } else if (strcmp(method, "getRingerMode") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     g_autoptr(FlValue) res = fl_value_new_string(muted ? "silent" : "normal");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "setRingerMode") == 0) {
     const char* mode = get_str_arg("ringerMode", "normal");
-    bool should_mute = (strcmp(mode, "silent") == 0 || strcmp(mode, "vibrate") == 0);
-    ApplyLinuxMute(should_mute);
-    g_autoptr(FlValue) res = fl_value_new_string(should_mute ? "silent" : "normal");
+    bool should_mute =
+        (strcmp(mode, "silent") == 0 || strcmp(mode, "vibrate") == 0);
+    LinuxVolumeController::ApplyMute(should_mute);
+    g_autoptr(FlValue) res =
+        fl_value_new_string(should_mute ? "silent" : "normal");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "hasDoNotDisturbAccess") == 0 ||
              strcmp(method, "requestDoNotDisturbAccess") == 0) {
@@ -528,55 +291,38 @@ static void xue_hua_navite_volume_controller_plugin_handle_method_call(
   } else if (strcmp(method, "getOutputDevices") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
-    std::string sink_name = ReadDefaultSinkName();
-    g_autoptr(FlValue) list = fl_value_new_list();
-    FlValue* dev = fl_value_new_map();
-    fl_value_set_string_take(dev, "id", fl_value_new_string(sink_name.c_str()));
-    fl_value_set_string_take(dev, "name", fl_value_new_string(sink_name.c_str()));
-    fl_value_set_string_take(dev, "route", fl_value_new_string("speaker"));
-    fl_value_set_string_take(dev, "isDefault", fl_value_new_bool(TRUE));
-    fl_value_set_string_take(dev, "isOutput", fl_value_new_bool(TRUE));
-    fl_value_set_string_take(dev, "isInput", fl_value_new_bool(FALSE));
-    fl_value_set_string_take(dev, "volume", fl_value_new_float(vol));
-    fl_value_set_string_take(dev, "isMuted", fl_value_new_bool(muted));
-    fl_value_append_take(list, dev);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
+    g_autoptr(FlValue) list =
+        LinuxAudioDeviceManager::ListOutputDevices(vol, muted);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(list));
   } else if (strcmp(method, "getCurrentOutputDevice") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
-    std::string sink_name = ReadDefaultSinkName();
-    g_autoptr(FlValue) dev = fl_value_new_map();
-    fl_value_set_string_take(dev, "id", fl_value_new_string(sink_name.c_str()));
-    fl_value_set_string_take(dev, "name", fl_value_new_string(sink_name.c_str()));
-    fl_value_set_string_take(dev, "route", fl_value_new_string("speaker"));
-    fl_value_set_string_take(dev, "isDefault", fl_value_new_bool(TRUE));
-    fl_value_set_string_take(dev, "isOutput", fl_value_new_bool(TRUE));
-    fl_value_set_string_take(dev, "isInput", fl_value_new_bool(FALSE));
-    fl_value_set_string_take(dev, "volume", fl_value_new_float(vol));
-    fl_value_set_string_take(dev, "isMuted", fl_value_new_bool(muted));
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
+    g_autoptr(FlValue) dev =
+        LinuxAudioDeviceManager::GetCurrentOutputDevice(vol, muted);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(dev));
   } else if (strcmp(method, "setOutputDevice") == 0) {
     const char* device_id = get_str_arg("deviceId", "");
-    bool ok = false;
-    if (device_id && strlen(device_id) > 0 &&
-        DetectLinuxBackend() == LinuxAudioBackend::kPactl) {
-      std::string cmd = std::string("pactl set-default-sink '") + device_id +
-                        "' >/dev/null 2>&1";
-      ok = (system(cmd.c_str()) == 0);
+    bool ok = LinuxAudioDeviceManager::SetOutputDevice(
+        device_id ? std::string(device_id) : std::string());
+    if (ok) {
+      double prev_vol = self->last_volume;
+      g_autoptr(FlValue) state =
+          BuildVolumeStateFlValue(self, self->default_stream);
+      EmitLinuxVolumeChange(self, state, prev_vol, "routeChange");
     }
     g_autoptr(FlValue) res = fl_value_new_bool(ok);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "getAppVolume") == 0) {
     double vol = 0.5;
     bool muted = false;
-    QueryLinuxVolumeAndMute(&vol, &muted);
+    LinuxVolumeController::QueryVolumeAndMute(&vol, &muted);
     g_autoptr(FlValue) res = fl_value_new_float(vol);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "setAppVolume") == 0) {
     double target = std::clamp(get_double_arg("volume", 1.0), 0.0, 1.0);
-    ApplyLinuxVolume(target);
+    LinuxVolumeController::ApplyVolume(target);
     g_autoptr(FlValue) res = fl_value_new_float(target);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(res));
   } else if (strcmp(method, "dispose") == 0) {

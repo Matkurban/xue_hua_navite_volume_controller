@@ -47,7 +47,8 @@ class XueHuaNaviteVolumeControllerWeb
   bool _suppressDomEcho = false;
 
   web.MutationObserver? _mutationObserver;
-  final Set<web.HTMLMediaElement> _attachedElements = <web.HTMLMediaElement>{};
+  final Map<web.HTMLMediaElement, JSFunction> _attachedListeners =
+      <web.HTMLMediaElement, JSFunction>{};
   final Map<web.HTMLMediaElement, JSObject> _gainNodes =
       <web.HTMLMediaElement, JSObject>{};
   JSObject? _audioContext;
@@ -110,7 +111,8 @@ class XueHuaNaviteVolumeControllerWeb
           if (_selectedDeviceId != 'default') {
             _trySetElementSinkId(media, _selectedDeviceId);
           }
-          if ((_gainBoost - 1.0).abs() > 0.001) {
+          if ((_gainBoost - 1.0).abs() > 0.001 ||
+              _gainNodes.containsKey(media)) {
             _applyGainToElement(media, _gainBoost);
           }
         }
@@ -121,27 +123,24 @@ class XueHuaNaviteVolumeControllerWeb
   }
 
   void _attachToMediaElement(web.HTMLMediaElement element) {
-    if (_attachedElements.contains(element)) return;
-    _attachedElements.add(element);
-
-    element.addEventListener(
-      'volumechange',
-      ((web.Event _) {
-        if (_suppressDomEcho) return;
-        final oldVolume = _isMuted ? 0.0 : _volume;
-        final newVolume = element.volume.clamp(0.0, 1.0);
-        final newMuted = element.muted || newVolume <= 0.0001;
-        if ((newVolume - _volume).abs() > 0.001 || newMuted != _isMuted) {
-          _volume = newVolume;
-          if (!newMuted && newVolume > 0.0001) {
-            _preMuteVolume = newVolume;
-          }
-          _isMuted = newMuted;
-          _syncAllMediaElements();
-          _emitChange(oldVolume: oldVolume, reason: 'domVolumeChange');
+    if (_attachedListeners.containsKey(element)) return;
+    final listener = ((web.Event _) {
+      if (_suppressDomEcho) return;
+      final oldVolume = _isMuted ? 0.0 : _volume;
+      final newVolume = element.volume.clamp(0.0, 1.0);
+      final newMuted = element.muted || newVolume <= 0.0001;
+      if ((newVolume - _volume).abs() > 0.001 || newMuted != _isMuted) {
+        _volume = newVolume;
+        if (!newMuted && newVolume > 0.0001) {
+          _preMuteVolume = newVolume;
         }
-      }).toJS,
-    );
+        _isMuted = newMuted;
+        _syncAllMediaElements();
+        _emitChange(oldVolume: oldVolume, reason: 'domVolumeChange');
+      }
+    }).toJS;
+    _attachedListeners[element] = listener;
+    element.addEventListener('volumechange', listener);
   }
 
   void _startDomObservation() {
@@ -475,6 +474,14 @@ class XueHuaNaviteVolumeControllerWeb
   Future<double> setWebGainBoost(double gain) async {
     _gainBoost = gain.clamp(0.0, 4.0);
     _syncAllMediaElements();
+    for (final gainNode in _gainNodes.values) {
+      try {
+        final gainParam = gainNode.getProperty<JSObject>('gain'.toJS);
+        gainParam.setProperty('value'.toJS, _gainBoost.toJS);
+      } catch (_) {
+        // Ignore stale or detached WebAudio nodes
+      }
+    }
     return _gainBoost;
   }
 
@@ -485,6 +492,24 @@ class XueHuaNaviteVolumeControllerWeb
   Future<void> dispose() async {
     _mutationObserver?.disconnect();
     _mutationObserver = null;
-    _attachedElements.clear();
+    for (final entry in _attachedListeners.entries) {
+      try {
+        entry.key.removeEventListener('volumechange', entry.value);
+      } catch (_) {
+        // Ignore if media element is no longer valid
+      }
+    }
+    _attachedListeners.clear();
+    _gainNodes.clear();
+    final ctx = _audioContext;
+    _audioContext = null;
+    if (ctx != null && ctx.has('close')) {
+      try {
+        ctx.callMethodVarArgs<JSAny?>('close'.toJS);
+      } catch (_) {
+        // Ignore AudioContext close errors
+      }
+    }
+    _initialized = false;
   }
 }
