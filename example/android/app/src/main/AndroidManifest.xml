@@ -1,4 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- xue_hua_navite_volume_controller: 修改音频路由与音量配置 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- xue_hua_navite_volume_controller: Android 6.0+ 切换静音/勿扰响铃模式 -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
     <application
         android:label="xue_hua_navite_volume_controller_example"
         android:name="${applicationName}"
